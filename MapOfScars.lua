@@ -306,31 +306,19 @@ local function getPlayerFacing()
 	return angle
 end
 
--- Angle from player's facing to a target map coordinate (x, y)
+-- Angle from player's facing to a target map coordinate (x, y), normalized to [-pi, pi].
+-- Map coords: +x is East, +y is South; playerAngle: 0=East, pi/2=South, pi=West, 3pi/2=North.
 local function getPlayerFacingAngle(x, y)
 	local px = playerX or 0
 	local py = playerY or 0
-	local pAngle = playerAngle
-
-	local angle = arctan2(x - px, y - py)
-	if angle > halfPi then
-		angle = angle - halfPi
-	else
-		angle = halfPi - angle
+	local diff = arctan2(y - py, x - px) - playerAngle
+	while diff > pi do
+		diff = diff - twoPi
 	end
-
-	if px < x and py > y then
-		angle = twoPi - angle
-		if angle > threeHalfPi and pAngle < halfPi then
-			angle = angle - twoPi
-		end
-	elseif px < x and py < y then
-		if pAngle > threeHalfPi then
-			pAngle = pAngle - twoPi
-		end
+	while diff < -pi do
+		diff = diff + twoPi
 	end
-
-	return angle - pAngle
+	return diff
 end
 
 local function hideOtherCardinals(cardinal)
