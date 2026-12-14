@@ -10,10 +10,19 @@
 	  - ClassicAPI  https://github.com/brues-code/ClassicAPI
 	                  * GetPlayerFacing() - native facing, replaces the old
 	                    "hidden minimap + 0-scale player-arrow model" hack.
-	                  * C_Map.GetPlayerMapPosition(uiMapID, unit) - map-percent
-	                    position for any visible/synced unit (target, mouseover,
-	                    nameplates, party/raid), independent of WorldMapFrame.
-	                  * UnitDistanceSquared(unit) - real yard distance.
+	                  * C_Map.GetPlayerMapPosition(uiMapID, unit, buf) - zero-alloc
+	                    map-percent position for any visible/synced unit,
+	                    independent of WorldMapFrame (with C_Map.GetMapInfo
+	                    parent-zone fallback for subzones without a rect).
+	                  * C_Map.GetMapWorldSize(uiMapID) - converts fixed POI /
+	                    waypoint map-percent deltas into real yard distances.
+	                  * C_Map.GetUserWaypointPositionForMap(uiMapID) +
+	                    USER_WAYPOINT_UPDATED - automatically pins the player's
+	                    map waypoint onto the compass.
+	                  * UnitGUID(unit) + UnitTokenFromGUID(guid) - keeps unit
+	                    POIs locked to the same mob across target switches
+	                    via nameplates/focus/etc. even without SuperWoW.
+	                  * UnitDistanceSquared(unit) - real yard distance for units.
 	                  * UnitInLineOfSight(unit) - terrain+WMO line of sight
 	                    (routes through UnitXP_SP3 when both are loaded).
 	                  * C_Timer.NewTicker - throttles POI distance/LoS refresh
@@ -27,6 +36,10 @@
 	                UnitExists(unit) returns a GUID as its 2nd value. Used to
 	                key and query unit-tracked POIs by GUID so switching targets
 	                cannot hijack an existing marker.
+
+	  - Nampower    https://github.com/brues-code/nampower
+	                GetUnitGUID(unit) fallback for direct GUID unit tracking
+	                when SuperWoW is not installed.
 ]]
 
 local Addon = CreateFrame('Frame')
@@ -34,6 +47,9 @@ local compass
 
 local POITable = {}
 local framePool = {}
+local parentMapCache = {}
+local mapWidthCache = {}
+local mapHeightCache = {}
 
 local pi = math.pi
 local halfPi = pi / 2
@@ -54,11 +70,16 @@ local format = string.format
 local StockGetPlayerMapPosition = GetPlayerMapPosition
 
 local DEFAULT_UNIT_TEXTURE = [[Interface\TargetingFrame\UI-RaidTargetingIcon_1]]
+local DEFAULT_WAYPOINT_TEXTURE = [[Interface\TargetingFrame\UI-RaidTargetingIcon_3]]
 local DEFAULT_PING_TEXTURE = [[Interface\Minimap\Ping\ping2]]
 
 local playerX, playerY = 0, 0
 local playerAngle = 0
 local compassEnabled = true
+
+-- Reusable Vector2DMixin buffers for ClassicAPI's C_Map.GetPlayerMapPosition
+local playerPosBuf
+local unitPosBuf
 
 local FADE_OUT = 0.3
 local OPACITY_COMPASS = 0.7
@@ -73,11 +94,20 @@ local NativeGetPlayerFacing = GetPlayerFacing
 
 local HAS_CLASSICAPI = false
 local HAS_CMAP = false
+local HAS_MAPINFO = false
+local HAS_MAPWORLDSIZE = false
+local HAS_USERWAYPOINT = false
+local HAS_UNITGUID = false
+local HAS_UNITTOKENFROMGUID = false
 local HAS_UNITDISTSQ = false
 local HAS_LOS = false
 local HAS_CTIMER = false
 local HAS_UNITXP3 = false
 local HAS_SUPERWOW = false
+local HAS_NAMPOWER = false
+
+local unitxpTag
+local nampowerVer
 
 local RawGetPlayerFacing
 
@@ -89,11 +119,30 @@ local function detectClientMods()
 	HAS_CMAP = (type(C_Map) == 'table'
 		and type(C_Map.GetPlayerMapPosition) == 'function'
 		and type(C_Map.GetBestMapForUnit) == 'function')
+	HAS_MAPINFO = (type(C_Map) == 'table' and type(C_Map.GetMapInfo) == 'function')
+	HAS_MAPWORLDSIZE = (type(C_Map) == 'table'
+		and type(C_Map.GetMapWorldSize) == 'function')
+	HAS_USERWAYPOINT = (type(C_Map) == 'table'
+		and type(C_Map.HasUserWaypoint) == 'function'
+		and type(C_Map.GetUserWaypointPositionForMap) == 'function')
+	HAS_UNITGUID = (type(UnitGUID) == 'function')
+	HAS_UNITTOKENFROMGUID = (type(UnitTokenFromGUID) == 'function')
 	HAS_UNITDISTSQ = (type(UnitDistanceSquared) == 'function')
 	HAS_LOS = (type(UnitInLineOfSight) == 'function')
 	HAS_CTIMER = (type(C_Timer) == 'table' and type(C_Timer.NewTicker) == 'function')
 	HAS_UNITXP3 = (type(UnitXP) == 'function') and pcall(UnitXP, 'nop', 'nop')
+	if HAS_UNITXP3 then
+		local ok, tag = pcall(UnitXP, 'version', 'tag')
+		if ok and tag then unitxpTag = tag end
+	end
 	HAS_SUPERWOW = (SUPERWOW_VERSION ~= nil)
+	HAS_NAMPOWER = (type(GetNampowerVersion) == 'function' and type(GetUnitGUID) == 'function')
+	if HAS_NAMPOWER then
+		local ok, maj, min, pat = pcall(GetNampowerVersion)
+		if ok and maj then
+			nampowerVer = format('%s.%s.%s', tostring(maj), tostring(min or 0), tostring(pat or 0))
+		end
+	end
 end
 
 ---------------------------------------------
@@ -173,14 +222,60 @@ local function createCompass()
 	compass.east = createCardinalDirection('E')
 end
 
--- Map-percent position of any unit. Prefers ClassicAPI's C_Map (works for
--- any visible/synced unit and is independent of WorldMapFrame).
+-- Resolve a usable zone uiMapID, falling back to parentMapID if a subzone has no world rect.
+local function getBestZoneMapID()
+	if not HAS_CMAP then return nil end
+	local uiMapID = C_Map.GetBestMapForUnit('player')
+	if not uiMapID then return nil end
+
+	local cached = parentMapCache[uiMapID]
+	if cached then return cached end
+
+	if HAS_MAPWORLDSIZE and HAS_MAPINFO then
+		local w = C_Map.GetMapWorldSize(uiMapID)
+		if not w then
+			local info = C_Map.GetMapInfo(uiMapID)
+			if info and info.parentMapID and info.parentMapID ~= 0 and info.parentMapID ~= 947 then
+				parentMapCache[uiMapID] = info.parentMapID
+				return info.parentMapID
+			end
+		end
+	end
+	parentMapCache[uiMapID] = uiMapID
+	return uiMapID
+end
+
+local function getMapWorldSizeCached(uiMapID)
+	if not HAS_MAPWORLDSIZE or not uiMapID then return nil, nil end
+	local w = mapWidthCache[uiMapID]
+	if w ~= nil then
+		if w == false then return nil, nil end
+		return w, mapHeightCache[uiMapID]
+	end
+	local rw, rh = C_Map.GetMapWorldSize(uiMapID)
+	if rw and rh and rw > 0 and rh > 0 then
+		mapWidthCache[uiMapID] = rw
+		mapHeightCache[uiMapID] = rh
+		return rw, rh
+	end
+	mapWidthCache[uiMapID] = false
+	return nil, nil
+end
+
+-- Map-percent position of any unit. Prefers ClassicAPI's C_Map with a
+-- reusable Vector2D buffer (zero per-frame table allocations).
 local function getUnitMapPosition(unit)
 	if HAS_CMAP then
-		local uiMapID = C_Map.GetBestMapForUnit('player')
+		local uiMapID = getBestZoneMapID()
 		if uiMapID then
-			local ok, pos = pcall(C_Map.GetPlayerMapPosition, uiMapID, unit)
+			local buf = (unit == 'player') and playerPosBuf or unitPosBuf
+			local ok, pos = pcall(C_Map.GetPlayerMapPosition, uiMapID, unit, buf)
 			if ok and pos then
+				if unit == 'player' then
+					playerPosBuf = pos
+				else
+					unitPosBuf = pos
+				end
 				local ux, uy = pos:GetXY()
 				if ux and uy then
 					return round(ux * 100, 3), round(uy * 100, 3)
@@ -206,11 +301,24 @@ local function getPlayerPosition()
 	return round((x or 0) * 100, 3), round((y or 0) * 100, 3)
 end
 
--- Used to measure map-percent distance for raw x/y POI points (minimap pings)
-local function getDistanceTo(x, y)
+-- Distance for fixed x/y POIs (minimap pings, user waypoints).
+-- Uses ClassicAPI's C_Map.GetMapWorldSize when available for real yard distance.
+-- Returns: dist, isYards
+local function getFixedDistance(x, y)
 	local px = playerX or 0
 	local py = playerY or 0
-	return sqrt((x - px) ^ 2 + (y - py) ^ 2)
+	local dx = x - px
+	local dy = y - py
+	if HAS_MAPWORLDSIZE and HAS_CMAP then
+		local uiMapID = getBestZoneMapID()
+		local w, h = getMapWorldSizeCached(uiMapID)
+		if w and h then
+			local dxYards = (dx / 100) * w
+			local dyYards = (dy / 100) * h
+			return sqrt(dxYards * dxYards + dyYards * dyYards), true
+		end
+	end
+	return sqrt(dx * dx + dy * dy), false
 end
 
 -- Distance (yards when available) + line-of-sight for a tracked unit.
@@ -234,7 +342,7 @@ local function getUnitDistanceAndLOS(unit, fallbackX, fallbackY)
 		end
 	end
 	if not dist then
-		dist = getDistanceTo(fallbackX or 0, fallbackY or 0)
+		dist, isYards = getFixedDistance(fallbackX or 0, fallbackY or 0)
 	end
 
 	if HAS_LOS then
@@ -248,6 +356,22 @@ local function getUnitDistanceAndLOS(unit, fallbackX, fallbackY)
 	end
 
 	return dist, hidden, isYards
+end
+
+-- Resolve a unit's GUID and whether the client accepts raw GUIDs as unit tokens.
+-- Returns: guidOrNil, directGuidSupported
+local function getUnitGUID(unit)
+	if HAS_SUPERWOW then
+		local _, g = UnitExists(unit)
+		if g then return g, true end
+	elseif HAS_NAMPOWER then
+		local ok, g = pcall(GetUnitGUID, unit)
+		if ok and g then return g, true end
+	elseif HAS_UNITGUID then
+		local ok, g = pcall(UnitGUID, unit)
+		if ok and g then return g, false end
+	end
+	return nil, false
 end
 
 ---------------------------------------------
@@ -425,19 +549,33 @@ local function updatePOIDistances()
 
 	for index, poi in pairs(POITable) do
 		if poi.unit then
-			if UnitExists(poi.unit) then
-				local ux, uy = getUnitMapPosition(poi.unit)
-				if ux and uy then
-					poi.x, poi.y = ux, uy
+			-- When tracking via ClassicAPI UnitGUID + UnitTokenFromGUID (without SuperWoW/Nampower),
+			-- re-resolve the live token if the original token shifted or was cleared.
+			if poi.guid and HAS_UNITGUID and HAS_UNITTOKENFROMGUID then
+				if not (UnitExists(poi.unit) and UnitGUID(poi.unit) == poi.guid) then
+					local resolved = UnitTokenFromGUID(poi.guid)
+					if resolved then
+						poi.unit = resolved
+					else
+						removePOI(index)
+					end
 				end
-				poi.dist, poi.hiddenLOS, poi.isYards = getUnitDistanceAndLOS(poi.unit, poi.x, poi.y)
-			else
-				-- Tracked unit is gone (dead, out of range, or target cleared without SuperWoW)
-				removePOI(index)
+			end
+
+			if POITable[index] then
+				if UnitExists(poi.unit) then
+					local ux, uy = getUnitMapPosition(poi.unit)
+					if ux and uy then
+						poi.x, poi.y = ux, uy
+					end
+					poi.dist, poi.hiddenLOS, poi.isYards = getUnitDistanceAndLOS(poi.unit, poi.x, poi.y)
+				else
+					-- Tracked unit is gone (dead, out of range, or target cleared)
+					removePOI(index)
+				end
 			end
 		else
-			poi.dist = getDistanceTo(poi.x, poi.y)
-			poi.isYards = false
+			poi.dist, poi.isYards = getFixedDistance(poi.x, poi.y)
 		end
 	end
 end
@@ -452,9 +590,9 @@ local function addPOI(index, x, y, texture, width, height, sticky, expire)
 	poi.x = x
 	poi.y = y
 	poi.unit = nil
+	poi.guid = nil
 	poi.hiddenLOS = false
-	poi.isYards = false
-	poi.dist = getDistanceTo(x, y)
+	poi.dist, poi.isYards = getFixedDistance(x, y)
 	poi.sticky = sticky and true or nil
 	if expire then
 		poi.time = 0
@@ -470,13 +608,9 @@ end
 local function addPOIForUnit(unit, texture, width, height, sticky, expire)
 	if not compass or not unit or not UnitExists(unit) then return false end
 
-	local guid
-	if HAS_SUPERWOW then
-		local _, g = UnitExists(unit)
-		guid = g
-	end
+	local guid, directGuid = getUnitGUID(unit)
 	local index = guid or ('unit:' .. unit)
-	local trackedToken = guid or unit
+	local trackedToken = (directGuid and guid) or unit
 
 	if not POITable[index] then
 		POITable[index] = {}
@@ -487,6 +621,7 @@ local function addPOIForUnit(unit, texture, width, height, sticky, expire)
 	poi.x = ux or playerX or 0
 	poi.y = uy or playerY or 0
 	poi.unit = trackedToken
+	poi.guid = (not directGuid and guid) or nil
 	poi.dist, poi.hiddenLOS, poi.isYards = getUnitDistanceAndLOS(trackedToken, poi.x, poi.y)
 	poi.sticky = sticky and true or nil
 	if expire then
@@ -498,6 +633,28 @@ local function addPOIForUnit(unit, texture, width, height, sticky, expire)
 	end
 	poi.frame = acquirePOIIcon(index, texture or DEFAULT_UNIT_TEXTURE, width or 24, height or 24)
 	return true
+end
+
+local function syncUserWaypoint()
+	if not HAS_USERWAYPOINT or not HAS_CMAP or not compass then return end
+	if not C_Map.HasUserWaypoint() then
+		removePOI('waypoint')
+		return
+	end
+	local uiMapID = getBestZoneMapID()
+	if not uiMapID then
+		removePOI('waypoint')
+		return
+	end
+	local pos = C_Map.GetUserWaypointPositionForMap(uiMapID)
+	if pos then
+		local wx, wy = pos:GetXY()
+		if wx and wy then
+			addPOI('waypoint', round(wx * 100, 3), round(wy * 100, 3), DEFAULT_WAYPOINT_TEXTURE, 22, 22, true, nil)
+			return
+		end
+	end
+	removePOI('waypoint')
 end
 
 local function clearAllPOIs()
@@ -531,6 +688,10 @@ Addon:SetScript('OnEvent', function()
 		detectClientMods()
 		updateFacingProvider()
 		createCompass()
+		if HAS_USERWAYPOINT then
+			Addon:RegisterEvent('USER_WAYPOINT_UPDATED')
+			Addon:RegisterEvent('ZONE_CHANGED_NEW_AREA')
+		end
 		if HAS_CTIMER and not tickerStarted then
 			C_Timer.NewTicker(0.2, updatePOIDistances)
 			tickerStarted = true
@@ -538,6 +699,9 @@ Addon:SetScript('OnEvent', function()
 	elseif event == 'PLAYER_ENTERING_WORLD' then
 		playerX, playerY = getPlayerPosition()
 		playerAngle = getPlayerFacing()
+		syncUserWaypoint()
+	elseif event == 'USER_WAYPOINT_UPDATED' or event == 'ZONE_CHANGED_NEW_AREA' then
+		syncUserWaypoint()
 	elseif event == 'MINIMAP_PING' then
 		if not compassEnabled then return end
 		local x = arg2
@@ -563,14 +727,23 @@ local function printStatus()
 		local color = has and '|cff40ff40' or '|cffff4040'
 		DEFAULT_CHAT_FRAME:AddMessage(color .. name .. ': ' .. (has and 'detected' or 'not detected') .. '|r' .. (note and ' - ' .. note or ''))
 	end
+	local capiVer = CLASSIC_API_VERSION and (' (v' .. tostring(CLASSIC_API_VERSION) .. ')') or ''
+	local xpVer = unitxpTag and (' (' .. tostring(unitxpTag) .. ')') or ''
+	local swowVer = SUPERWOW_VERSION and (' (' .. tostring(SUPERWOW_VERSION) .. ')') or ''
+	local npVer = nampowerVer and (' (v' .. nampowerVer .. ')') or ''
+
 	DEFAULT_CHAT_FRAME:AddMessage('|cffffd200MapOfScars|r mod status:')
-	line('ClassicAPI', HAS_CLASSICAPI, HAS_CLASSICAPI and 'using native GetPlayerFacing()' or 'using hidden-model facing hack')
-	line('  - C_Map', HAS_CMAP, HAS_CMAP and 'unit POIs track any unit token (target/mouseover/etc)' or 'unit POIs limited to stock GetPlayerMapPosition')
+	line('ClassicAPI' .. capiVer, HAS_CLASSICAPI, HAS_CLASSICAPI and 'using native GetPlayerFacing()' or 'using hidden-model facing hack')
+	line('  - C_Map', HAS_CMAP, HAS_CMAP and 'unit POIs track any unit token (zero-alloc buffer)' or 'unit POIs limited to stock GetPlayerMapPosition')
+	line('  - C_Map.GetMapWorldSize', HAS_MAPWORLDSIZE, HAS_MAPWORLDSIZE and 'fixed POIs/waypoints show real yard distance (cached)' or 'fixed POIs use map-percent distance')
+	line('  - C_Map UserWaypoint', HAS_USERWAYPOINT, HAS_USERWAYPOINT and 'auto-pinning map waypoints on compass' or 'waypoint pinning disabled')
+	line('  - UnitGUID / TokenFromGUID', HAS_UNITGUID and HAS_UNITTOKENFROMGUID, (HAS_UNITGUID and HAS_UNITTOKENFROMGUID) and 'GUID fallback via nameplates/focus when SuperWoW/Nampower absent' or 'unavailable')
 	line('  - UnitDistanceSquared', HAS_UNITDISTSQ, HAS_UNITDISTSQ and 'unit POI distance is real yards' or 'falls back to UnitXP_SP3 or map-percent')
 	line('  - UnitInLineOfSight', HAS_LOS, HAS_LOS and 'unit POIs hide when occluded' or 'falls back to UnitXP_SP3 or disabled')
 	line('  - C_Timer', HAS_CTIMER, HAS_CTIMER and 'POI distance/LoS refreshed 5x/sec via ticker' or 'refreshed every frame')
-	line('UnitXP_SP3', HAS_UNITXP3, (HAS_UNITDISTSQ and HAS_LOS) and 'installed (ClassicAPI covers distance/LoS)' or 'used as distance/LoS fallback')
-	line('SuperWoW', HAS_SUPERWOW, HAS_SUPERWOW and 'unit POIs keyed & queried by GUID' or 'unit POIs keyed by unit token')
+	line('UnitXP_SP3' .. xpVer, HAS_UNITXP3, (HAS_UNITDISTSQ and HAS_LOS) and 'installed (ClassicAPI covers distance/LoS)' or 'used as distance/LoS fallback')
+	line('SuperWoW' .. swowVer, HAS_SUPERWOW, HAS_SUPERWOW and 'unit POIs keyed & queried directly by GUID' or 'inactive')
+	line('Nampower' .. npVer, HAS_NAMPOWER, HAS_NAMPOWER and (HAS_SUPERWOW and 'installed (SuperWoW handles GUIDs)' or 'used for direct GetUnitGUID tracking') or 'inactive')
 end
 
 SLASH_MAPOFSCARSSTATUS1 = '/mosstatus'

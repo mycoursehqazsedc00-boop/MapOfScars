@@ -10,9 +10,10 @@ None of these are required — the addon works like stock `MapOfScars` with no D
 
 | Mod | Purpose in this addon | Required? |
 |---|---|---|
-| **ClassicAPI** (`ClassicAPI.dll`) | Native `GetPlayerFacing()`; `C_Map.GetPlayerMapPosition` for live unit tracking (independent of `WorldMapFrame`); `UnitDistanceSquared` / `UnitInLineOfSight` for yard distance and terrain-aware LoS hiding; `C_Timer.NewTicker` to throttle POI distance/LoS updates to 5x/sec | Optional |
+| **ClassicAPI** (`ClassicAPI.dll`) | Native `GetPlayerFacing()`; `C_Map.GetPlayerMapPosition(..., buf)` for zero-alloc live unit tracking (independent of `WorldMapFrame`, with `C_Map.GetMapInfo` parent-zone fallback for subzones); `C_Map.GetMapWorldSize` (cached) for real yard distance on fixed POIs/waypoints; `C_Map.GetUserWaypointPositionForMap` + `USER_WAYPOINT_UPDATED` to auto-pin map waypoints; `UnitGUID` + `UnitTokenFromGUID` GUID tracking fallback; `UnitDistanceSquared` / `UnitInLineOfSight` for unit yard distance and terrain-aware LoS hiding; `C_Timer.NewTicker` to throttle POI distance/LoS updates to 5x/sec | Optional |
 | **UnitXP SP3** (`UnitXP_SP3.dll`) | Fallback for yard distance (`distanceBetween`) and line of sight (`inSight`) when ClassicAPI is not installed | Optional |
-| **SuperWoW** (`SuperWoWhook.dll`) | Keys and queries unit-tracked POIs by GUID (from `UnitExists(unit)`) so switching targets does not hijack an existing marker | Optional |
+| **SuperWoW** (`SuperWoWhook.dll`) | Keys and queries unit-tracked POIs directly by GUID (from `UnitExists(unit)`) so switching targets does not hijack an existing marker | Optional |
+| **Nampower** (`nampower.dll`) | Fallback for direct GUID unit tracking (`GetUnitGUID`) when SuperWoW is not installed | Optional |
 
 Run `/mosstatus` in-game at any time to see which mods are detected and active.
 
@@ -21,6 +22,7 @@ Run `/mosstatus` in-game at any time to see which mods are detected and active.
 - **Top-of-Screen Compass:** Smooth per-frame cardinal direction labels (`N` / `S` / `E` / `W`).
 - **Minimap Ping Markers:** Automatically pins temporary markers on `MINIMAP_PING` with fade-out.
 - **Live Unit Tracking:** Pin a compass marker (with yard distance label when ClassicAPI or UnitXP SP3 is present) to any unit token (`/mos track target`, `mouseover`, `party1`, etc.) or via `/run MapOfScars_AddPOIForUnit("target")`.
+- **User Waypoint Tracking:** Automatically pins ClassicAPI map waypoints (`USER_WAYPOINT_UPDATED`) onto the compass with yard distance.
 - **Line-of-Sight Culling:** Hides unit-tracked markers when occluded by terrain or buildings (with ClassicAPI or UnitXP SP3).
 
 ## What Was Added / Improved
